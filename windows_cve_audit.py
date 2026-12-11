@@ -2,10 +2,10 @@
 import boto3
 import csv
 import json
-import time
+import re
 import sys
+import time
 from datetime import datetime, timezone
-from botocore.exceptions import ClientError
 
 # ============================================================
 # CONFIGURATION
@@ -33,12 +33,52 @@ STATE_TIMEOUT = 900
 SSM_TIMEOUT = 900
 POLL_INTERVAL = 10
 
-# Windows Server 2022 December 8, 2026 security updates
-KB_NET48 = "KB5137287"
-KB_NET481 = "KB5137284"
+# ============================================================
+# FIXED VERSION THRESHOLDS
+#
+# Versions below the applicable threshold are classified
+# as Affected.
+#
+# These are version checks only.
+# No KB, hotfix or patch installation checks are performed.
+# ============================================================
+
+NET35_FIXED = {
+    "2016": "2.0.50727.8990",
+    "2019": "2.0.50727.9077",
+    "2022": "2.0.50727.9192",
+    "2025": "2.0.50727.9192"
+}
+
+NET4_FIXED = {
+    "2016": {
+        "legacy": "4.7.4152.0",
+        "4.8": "4.8.4813.0"
+    },
+    "2019": {
+        "legacy": "4.7.4152.0",
+        "4.8": "4.8.4813.0"
+    },
+    "2022": {
+        "4.8": "4.8.4813.0",
+        "4.8.1": "4.8.9366.0"
+    },
+    "2025": {
+        "4.8.1": "4.8.9366.0"
+    }
+}
 
 # ============================================================
-# READ-ONLY WINDOWS POWERSHELL AUDIT
+# POWERSHELL AUDIT
+#
+# Read-only inventory:
+# - Windows OS
+# - .NET Framework 3.5 and 4.x
+# - Actual runtime DLL versions
+# - IIS and ASP.NET features
+# - IIS service and application pools
+#
+# No KB or patch inventory is collected.
 # ============================================================
 
 POWERSHELL_SCRIPT = r'''
@@ -66,12 +106,41 @@ function Get-FeatureState {
     }
 }
 
+function Get-FileInventory {
+    param([string[]]$Paths)
+
+    $items = @()
+
+    foreach ($path in $Paths) {
+        if (Test-Path $path) {
+            $file = Get-Item $path
+
+            $items += [PSCustomObject]@{
+                Path = $path
+                ProductVersion = $file.VersionInfo.ProductVersion
+                FileVersion = $file.VersionInfo.FileVersion
+            }
+        }
+    }
+
+    return @($items)
+}
+
+# ------------------------------------------------------------
 # Operating system
+# ------------------------------------------------------------
+
 $os = Get-CimInstance Win32_OperatingSystem
 
-# .NET Framework 3.5
+# ------------------------------------------------------------
+# .NET Framework 3.5 registry
+# ------------------------------------------------------------
+
 $net35Path = "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v3.5"
-$net35 = Get-ItemProperty -Path $net35Path -ErrorAction SilentlyContinue
+
+$net35 = Get-ItemProperty `
+    -Path $net35Path `
+    -ErrorAction SilentlyContinue
 
 $net35Installed = $false
 $net35Version = "NotInstalled"
@@ -81,9 +150,25 @@ if ($null -ne $net35 -and $net35.Install -eq 1) {
     $net35Version = [string]$net35.Version
 }
 
-# .NET Framework 4.x
+# .NET 3.5 actual runtime files
+$net35Paths = @(
+    "$env:windir\Microsoft.NET\Framework\v2.0.50727\mscorlib.dll",
+    "$env:windir\Microsoft.NET\Framework\v2.0.50727\System.Web.dll",
+    "$env:windir\Microsoft.NET\Framework64\v2.0.50727\mscorlib.dll",
+    "$env:windir\Microsoft.NET\Framework64\v2.0.50727\System.Web.dll"
+)
+
+$net35Dlls = Get-FileInventory -Paths $net35Paths
+
+# ------------------------------------------------------------
+# .NET Framework 4.x registry
+# ------------------------------------------------------------
+
 $net4Path = "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"
-$net4 = Get-ItemProperty -Path $net4Path -ErrorAction SilentlyContinue
+
+$net4 = Get-ItemProperty `
+    -Path $net4Path `
+    -ErrorAction SilentlyContinue
 
 $net4Installed = $false
 $net4Version = "NotInstalled"
@@ -95,13 +180,28 @@ if ($null -ne $net4 -and $net4.Install -eq 1) {
     $net4Release = [int]$net4.Release
 }
 
-# IIS / ASP.NET features
+# .NET 4.x actual runtime files
+$net4Paths = @(
+    "$env:windir\Microsoft.NET\Framework\v4.0.30319\mscorlib.dll",
+    "$env:windir\Microsoft.NET\Framework\v4.0.30319\System.Web.dll",
+    "$env:windir\Microsoft.NET\Framework64\v4.0.30319\mscorlib.dll",
+    "$env:windir\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll"
+)
+
+$net4Dlls = Get-FileInventory -Paths $net4Paths
+
+# ------------------------------------------------------------
+# IIS / ASP.NET Windows features
+# ------------------------------------------------------------
+
 $webServer = Get-FeatureState "Web-Server"
 $webAspNet45 = Get-FeatureState "Web-Asp-Net45"
 $webAspNet = Get-FeatureState "Web-Asp-Net"
 
 # IIS service
-$iisService = Get-Service -Name W3SVC -ErrorAction SilentlyContinue
+$iisService = Get-Service `
+    -Name W3SVC `
+    -ErrorAction SilentlyContinue
 
 if ($null -ne $iisService) {
     $iisServiceStatus = [string]$iisService.Status
@@ -112,6 +212,8 @@ else {
 
 # IIS application pools
 $appPoolNames = @()
+$appPoolDetails = @()
+
 $appcmd = "$env:windir\System32\inetsrv\appcmd.exe"
 
 if (Test-Path $appcmd) {
@@ -120,101 +222,18 @@ if (Test-Path $appcmd) {
             & $appcmd list apppool /text:name 2>$null |
             Where-Object { $_ }
         )
+
+        $appPoolDetails = @(
+            & $appcmd list apppool /text:managedRuntimeVersion 2>$null |
+            Where-Object { $_ }
+        )
     }
     catch {}
 }
 
-# System.Web.dll versions
-$dllPaths = @(
-    "$env:windir\Microsoft.NET\Framework\v4.0.30319\System.Web.dll",
-    "$env:windir\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll"
-)
-
-$dllVersions = @()
-
-foreach ($path in $dllPaths) {
-    if (Test-Path $path) {
-        $file = Get-Item $path
-
-        $dllVersions += (
-            $path + "=" + $file.VersionInfo.ProductVersion
-        )
-    }
-}
-
-# Installed Windows hotfixes
-$hotfixes = @()
-
-try {
-    $hotfixes = @(
-        Get-HotFix -ErrorAction Stop |
-        ForEach-Object {
-            [PSCustomObject]@{
-                KB = $_.HotFixID
-                InstalledOn = if ($_.InstalledOn) {
-                    $_.InstalledOn.ToString("yyyy-MM-dd")
-                }
-                else {
-                    "Unknown"
-                }
-            }
-        }
-    )
-}
-catch {}
-
-# Check servicing packages for the applicable .NET update.
-# Get-WindowsPackage is an inventory operation; it does not install
-# or remove packages.
-
-$servicingPackages = @()
-$packageCheckAvailable = $false
-
-try {
-    $allPackages = Get-WindowsPackage -Online -ErrorAction Stop
-    $packageCheckAvailable = $true
-
-    $servicingPackages = @(
-        $allPackages |
-        Where-Object {
-            $_.PackageState -eq "Installed" -and
-            $_.PackageName -match "KB5137287|KB5137284"
-        } |
-        ForEach-Object {
-            [PSCustomObject]@{
-                PackageName = $_.PackageName
-                PackageState = [string]$_.PackageState
-            }
-        }
-    )
-}
-catch {}
-
-# Pending reboot indicators
-$rebootPending = $false
-
-$rebootPaths = @(
-    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
-    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
-)
-
-foreach ($path in $rebootPaths) {
-    if (Test-Path $path) {
-        $rebootPending = $true
-    }
-}
-
-try {
-    $sessionManager = Get-ItemProperty `
-        "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" `
-        -Name PendingFileRenameOperations `
-        -ErrorAction SilentlyContinue
-
-    if ($null -ne $sessionManager.PendingFileRenameOperations) {
-        $rebootPending = $true
-    }
-}
-catch {}
+# ------------------------------------------------------------
+# JSON result
+# ------------------------------------------------------------
 
 $result = [PSCustomObject]@{
     ComputerName = $env:COMPUTERNAME
@@ -226,10 +245,12 @@ $result = [PSCustomObject]@{
 
     DotNet35Installed = $net35Installed
     DotNet35Version = $net35Version
+    DotNet35DLLs = @($net35Dlls)
 
     DotNet4Installed = $net4Installed
     DotNet4Version = $net4Version
     DotNet4Release = $net4Release
+    DotNet4DLLs = @($net4Dlls)
 
     WebServer = $webServer
     WebAspNet45 = $webAspNet45
@@ -237,14 +258,7 @@ $result = [PSCustomObject]@{
 
     IISServiceStatus = $iisServiceStatus
     IISApplicationPools = @($appPoolNames)
-
-    SystemWebDLLVersions = @($dllVersions)
-
-    InstalledUpdates = @($hotfixes)
-    ServicingPackages = @($servicingPackages)
-    PackageCheckAvailable = $packageCheckAvailable
-
-    RebootPending = $rebootPending
+    IISApplicationPoolRuntimeVersions = @($appPoolDetails)
 
     AuditTime = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 }
@@ -262,15 +276,14 @@ SUMMARY_FIELDS = [
     "ComputerName",
     "OperatingSystem",
     "InstanceState",
-    "DotNetVersion",
-    "RequiredSecurityUpdate",
-    "SecurityUpdateStatus",
-    "IIS_ASPNET",
-    "RebootPending",
+    "DotNet35",
+    "DotNet4",
+    "IISStatus",
+    "ASP.NETStatus",
     "CVEAssessment",
+    "AssessmentDetails",
     "AuditStatus",
-    "AuditTime",
-    "Notes"
+    "AuditTime"
 ]
 
 DETAIL_FIELDS = [
@@ -290,24 +303,20 @@ DETAIL_FIELDS = [
     "OSBuild",
     "Architecture",
     "DotNet35Installed",
-    "DotNet35Version",
+    "DotNet35RegistryVersion",
+    "DotNet35DLLVersions",
     "DotNet4Installed",
     "DotNet4Version",
     "DotNet4Release",
-    "RequiredSecurityUpdate",
-    "SecurityUpdateStatus",
-    "HotfixEvidence",
-    "ServicingPackageEvidence",
-    "PackageCheckAvailable",
+    "DotNet4DLLVersions",
     "IISInstalled",
     "ASPNET45Installed",
     "ASPNETInstalled",
     "IISServiceStatus",
     "IISApplicationPools",
-    "SystemWebDLLVersions",
-    "InstalledUpdates",
-    "RebootPending",
+    "IISApplicationPoolRuntimeVersions",
     "CVEAssessment",
+    "AssessmentDetails",
     "AuditTime"
 ]
 
@@ -335,25 +344,264 @@ def save_row(filename, fields, row):
 
 
 # ============================================================
-# EC2 HELPERS
+# VERSION HELPERS
 # ============================================================
 
-def get_instance(instance_id):
-    response = ec2.describe_instances(InstanceIds=[instance_id])
+def parse_version(value):
+    if not value:
+        return None
 
-    for reservation in response["Reservations"]:
-        for instance in reservation["Instances"]:
-            return instance
+    match = re.search(r"\d+(?:\.\d+){1,3}", str(value))
 
-    raise RuntimeError(f"Instance {instance_id} was not found")
+    if not match:
+        return None
+
+    try:
+        parts = tuple(int(x) for x in match.group(0).split("."))
+        return parts + (0,) * (4 - len(parts))
+    except ValueError:
+        return None
 
 
-def get_instance_state(instance_id):
-    return get_instance(instance_id)["State"]["Name"]
+def get_file_version(item):
+    return (
+        item.get("ProductVersion")
+        or item.get("FileVersion")
+        or ""
+    )
 
+
+def compare_file_versions(files, fixed_version, component):
+    """
+    Returns:
+      Affected
+      Not Affected
+      Unable to Determine
+
+    Any detected runtime DLL below the fixed build means
+    the component is classified as Affected.
+    """
+
+    if not files:
+        return (
+            "Unable to Determine",
+            f"{component}: runtime DLLs were not found"
+        )
+
+    detected = []
+    incomplete = []
+
+    for item in files:
+        version = get_file_version(item)
+
+        if not version:
+            incomplete.append(item.get("Path", "Unknown path"))
+            continue
+
+        installed = parse_version(version)
+        fixed = parse_version(fixed_version)
+
+        if installed is None or fixed is None:
+            incomplete.append(item.get("Path", "Unknown path"))
+            continue
+
+        detected.append({
+            "path": item.get("Path", ""),
+            "version": version,
+            "affected": installed < fixed
+        })
+
+    # Any vulnerable DLL is sufficient to flag the component.
+    affected_files = [
+        item for item in detected if item["affected"]
+    ]
+
+    if affected_files:
+        evidence = "; ".join(
+            f"{item['path']} = {item['version']}"
+            for item in affected_files
+        )
+
+        return (
+            "Affected",
+            f"{component}: below fixed build {fixed_version}. {evidence}"
+        )
+
+    if incomplete:
+        return (
+            "Unable to Determine",
+            f"{component}: incomplete DLL version information"
+        )
+
+    if not detected:
+        return (
+            "Unable to Determine",
+            f"{component}: no usable runtime version information"
+        )
+
+    evidence = "; ".join(
+        f"{item['path']} = {item['version']}"
+        for item in detected
+    )
+
+    return (
+        "Not Affected",
+        f"{component}: detected version meets fixed build {fixed_version}. {evidence}"
+    )
+
+
+def get_os_year(os_name):
+    match = re.search(
+        r"Windows Server\s+(2016|2019|2022|2025)",
+        os_name or "",
+        re.IGNORECASE
+    )
+
+    return match.group(1) if match else None
+
+
+def get_net4_family(release):
+    release = int(release or 0)
+
+    if release >= 533320:
+        return "4.8.1"
+
+    if release >= 528040:
+        return "4.8"
+
+    if release >= 461808:
+        return "legacy"
+
+    if release >= 394802:
+        return "legacy"
+
+    return "Unknown"
+
+
+# ============================================================
+# .NET VERSION ASSESSMENT
+# ============================================================
+
+def assess_cve(data):
+
+    os_name = data.get("OSName", "")
+    os_year = get_os_year(os_name)
+
+    net35_installed = data.get("DotNet35Installed") is True
+    net4_installed = data.get("DotNet4Installed") is True
+
+    net35_files = data.get("DotNet35DLLs", [])
+    net4_files = data.get("DotNet4DLLs", [])
+
+    net4_release = int(data.get("DotNet4Release") or 0)
+    net4_family = get_net4_family(net4_release)
+
+    if not os_year:
+        return (
+            "Unable to Determine",
+            "No validated version criteria for this Windows Server version"
+        )
+
+    if not net35_installed and not net4_installed:
+        return (
+            "Not Affected",
+            "The assessed .NET Framework 3.5 and 4.x components were not detected"
+        )
+
+    checks = []
+
+    # --------------------------------------------------------
+    # .NET Framework 3.5
+    # --------------------------------------------------------
+
+    if net35_installed:
+
+        fixed_net35 = NET35_FIXED.get(os_year)
+
+        if fixed_net35:
+            result = compare_file_versions(
+                net35_files,
+                fixed_net35,
+                ".NET Framework 3.5"
+            )
+        else:
+            result = (
+                "Unable to Determine",
+                ".NET Framework 3.5: no validated fixed-build threshold"
+            )
+
+        checks.append(result)
+
+    # --------------------------------------------------------
+    # .NET Framework 4.x
+    # --------------------------------------------------------
+
+    if net4_installed:
+
+        fixed_net4 = (
+            NET4_FIXED
+            .get(os_year, {})
+            .get(net4_family)
+        )
+
+        if fixed_net4:
+            result = compare_file_versions(
+                net4_files,
+                fixed_net4,
+                f".NET Framework {net4_family}"
+            )
+        else:
+            result = (
+                "Unable to Determine",
+                f".NET Framework {net4_family}: no validated fixed-build threshold for this OS"
+            )
+
+        checks.append(result)
+
+    statuses = [item[0] for item in checks]
+    details = " | ".join(item[1] for item in checks)
+
+    if "Affected" in statuses:
+        return "Affected", details
+
+    if "Unable to Determine" in statuses:
+        return "Unable to Determine", details
+
+    return "Not Affected", details
+
+
+# ============================================================
+# IIS / ASP.NET ASSESSMENT
+# ============================================================
+
+def get_iis_status(data):
+
+    web_server = data.get("WebServer", "Unknown")
+    aspnet45 = data.get("WebAspNet45", "Unknown")
+    aspnet = data.get("WebAspNet", "Unknown")
+
+    if web_server == "Installed" and (
+        aspnet45 == "Installed" or aspnet == "Installed"
+    ):
+        return "IIS and ASP.NET detected"
+
+    if web_server == "Installed":
+        return "IIS detected; ASP.NET feature not detected"
+
+    if web_server == "NotInstalled":
+        return "IIS not detected"
+
+    return "Unable to Determine"
+
+
+# ============================================================
+# EC2 DISCOVERY
+# ============================================================
 
 def discover_stopped_windows_instances():
+
     instances = []
+
     paginator = ec2.get_paginator("describe_instances")
 
     for page in paginator.paginate(
@@ -362,7 +610,9 @@ def discover_stopped_windows_instances():
             {"Name": "instance-state-name", "Values": ["stopped"]}
         ]
     ):
+
         for reservation in page["Reservations"]:
+
             for instance in reservation["Instances"]:
 
                 name = next(
@@ -376,20 +626,34 @@ def discover_stopped_windows_instances():
 
                 instances.append({
                     "InstanceId": instance["InstanceId"],
-                    "InstanceName": name,
-                    "OriginalState": "stopped"
+                    "InstanceName": name
                 })
 
     return sorted(
         instances,
-        key=lambda item: item["InstanceName"].lower()
+        key=lambda x: x["InstanceName"].lower()
     )
 
 
-def wait_for_state(instance_id, target_states, timeout=STATE_TIMEOUT):
+def get_instance_state(instance_id):
+
+    response = ec2.describe_instances(
+        InstanceIds=[instance_id]
+    )
+
+    for reservation in response["Reservations"]:
+        for instance in reservation["Instances"]:
+            return instance["State"]["Name"]
+
+    raise RuntimeError(f"Instance not found: {instance_id}")
+
+
+def wait_for_state(instance_id, target_states):
+
     start = time.time()
 
-    while time.time() - start < timeout:
+    while time.time() - start < STATE_TIMEOUT:
+
         state = get_instance_state(instance_id)
 
         if state in target_states:
@@ -397,15 +661,77 @@ def wait_for_state(instance_id, target_states, timeout=STATE_TIMEOUT):
 
         if state in ["terminated", "shutting-down"]:
             raise RuntimeError(
-                f"Instance entered unexpected state: {state}"
+                f"Unexpected EC2 state: {state}"
             )
 
         time.sleep(POLL_INTERVAL)
 
     raise TimeoutError(
         f"Timed out waiting for {instance_id}. "
-        f"Expected: {target_states}. "
-        f"Current state: {get_instance_state(instance_id)}"
+        f"Expected state: {target_states}"
+    )
+
+
+# ============================================================
+# START / STOP WORKFLOW
+# ============================================================
+
+def start_instance(instance_id):
+
+    # Recheck immediately before starting.
+    state = get_instance_state(instance_id)
+
+    if state != "stopped":
+        raise RuntimeError(
+            f"Instance is no longer stopped: {state}"
+        )
+
+    ec2.start_instances(
+        InstanceIds=[instance_id]
+    )
+
+    return wait_for_state(
+        instance_id,
+        {"running"}
+    )
+
+
+def restore_stopped_state(instance_id):
+
+    state = get_instance_state(instance_id)
+
+    if state == "stopped":
+        return "stopped"
+
+    if state == "stopping":
+        return wait_for_state(
+            instance_id,
+            {"stopping", "stopped"}
+        )
+
+    if state == "pending":
+        wait_for_state(
+            instance_id,
+            {"running"}
+        )
+
+        state = get_instance_state(instance_id)
+
+    if state == "running":
+
+        print("  Stopping the instance started by this script...")
+
+        ec2.stop_instances(
+            InstanceIds=[instance_id]
+        )
+
+        return wait_for_state(
+            instance_id,
+            {"stopping", "stopped"}
+        )
+
+    raise RuntimeError(
+        f"Cannot safely restore instance. Current state: {state}"
     )
 
 
@@ -414,6 +740,7 @@ def wait_for_state(instance_id, target_states, timeout=STATE_TIMEOUT):
 # ============================================================
 
 def get_ssm_status(instance_id):
+
     response = ssm.describe_instance_information(
         Filters=[
             {
@@ -431,10 +758,12 @@ def get_ssm_status(instance_id):
     return items[0].get("PingStatus", "Unknown")
 
 
-def wait_for_ssm_online(instance_id, timeout=SSM_TIMEOUT):
+def wait_for_ssm_online(instance_id):
+
     start = time.time()
 
-    while time.time() - start < timeout:
+    while time.time() - start < SSM_TIMEOUT:
+
         status = get_ssm_status(instance_id)
 
         if status == "Online":
@@ -447,184 +776,8 @@ def wait_for_ssm_online(instance_id, timeout=SSM_TIMEOUT):
     )
 
 
-# ============================================================
-# START / STOP
-# ============================================================
-
-def start_instance(instance_id):
-    # Recheck immediately before starting.
-    state = get_instance_state(instance_id)
-
-    if state != "stopped":
-        raise RuntimeError(
-            f"Instance is no longer stopped. Current state: {state}"
-        )
-
-    print("  Starting instance...")
-
-    # The caller records the start request before this API call,
-    # so cleanup can inspect the instance even if the API times out.
-    ec2.start_instances(InstanceIds=[instance_id])
-
-    return wait_for_state(instance_id, {"running"})
-
-
-def restore_stopped_state(instance_id):
-    state = get_instance_state(instance_id)
-
-    if state == "stopped":
-        print("  Instance is already stopped.")
-        return "stopped"
-
-    if state == "stopping":
-        print("  Instance is stopping. Waiting for confirmation...")
-        return wait_for_state(
-            instance_id,
-            {"stopping", "stopped"}
-        )
-
-    if state == "pending":
-        print("  Instance is still pending. Waiting for running...")
-        wait_for_state(instance_id, {"running"})
-        state = get_instance_state(instance_id)
-
-    if state == "running":
-        print("  Stopping instance started by this script...")
-        ec2.stop_instances(InstanceIds=[instance_id])
-
-        return wait_for_state(
-            instance_id,
-            {"stopping", "stopped"}
-        )
-
-    raise RuntimeError(
-        f"Cannot safely restore instance. Current state: {state}"
-    )
-
-
-# ============================================================
-# CVE UPDATE ASSESSMENT
-# ============================================================
-
-def assess_cve(data):
-    os_name = (data.get("OSName") or "").lower()
-
-    net4_installed = data.get("DotNet4Installed") is True
-    net35_installed = data.get("DotNet35Installed") is True
-    release = int(data.get("DotNet4Release") or 0)
-
-    if "windows server 2022" not in os_name:
-        return (
-            "Not mapped",
-            "Unable to determine - OS update mapping not configured"
-        )
-
-    if not net4_installed:
-        if net35_installed:
-            return (
-                "Unable to determine",
-                "Needs Review - .NET 3.5 detected without .NET 4.x"
-            )
-
-        return (
-            "Not Applicable",
-            "No .NET Framework 3.5 or 4.x detected"
-        )
-
-    # .NET Framework release mapping for Windows Server 2022.
-    if release >= 533320:
-        required_kb = KB_NET481
-        framework = ".NET Framework 4.8.1"
-
-    elif release >= 528040:
-        required_kb = KB_NET48
-        framework = ".NET Framework 4.8"
-
-    else:
-        return (
-            "Unable to determine",
-            "Needs Review - .NET release not mapped"
-        )
-
-    installed_hotfixes = {
-        str(item.get("HotFixID", item.get("KB", ""))).upper()
-        for item in data.get("InstalledUpdates", [])
-    }
-
-    installed_packages = {
-        str(item.get("PackageName", "")).upper()
-        for item in data.get("ServicingPackages", [])
-    }
-
-    hotfix_match = required_kb.upper() in installed_hotfixes
-
-    package_match = any(
-        required_kb.upper() in package
-        for package in installed_packages
-    )
-
-    if hotfix_match or package_match:
-        evidence = []
-
-        if hotfix_match:
-            evidence.append("Hotfix inventory")
-
-        if package_match:
-            evidence.append("Installed servicing package")
-
-        if data.get("RebootPending"):
-            return (
-                required_kb,
-                "Update detected - reboot pending (" +
-                ", ".join(evidence) + ")"
-            )
-
-        return (
-            required_kb,
-            "Patched - update detected (" +
-            ", ".join(evidence) + ")"
-        )
-
-    if not data.get("PackageCheckAvailable"):
-        return (
-            required_kb,
-            "Needs Review - update not detected; servicing package check unavailable"
-        )
-
-    return (
-        required_kb,
-        "Update not detected - potentially vulnerable (" + framework + ")"
-    )
-
-
-# ============================================================
-# IIS / ASP.NET DESCRIPTION
-# ============================================================
-
-def get_iis_assessment(data):
-    web_server = data.get("WebServer", "Unknown")
-    aspnet45 = data.get("WebAspNet45", "Unknown")
-    aspnet = data.get("WebAspNet", "Unknown")
-
-    if web_server == "Installed" and (
-        aspnet45 == "Installed" or aspnet == "Installed"
-    ):
-        return "IIS and ASP.NET features detected"
-
-    if web_server == "Installed":
-        return "IIS detected; ASP.NET feature not detected"
-
-    if web_server == "NotInstalled":
-        return "IIS feature not detected"
-
-    return "Unable to determine"
-
-
-# ============================================================
-# SSM AUDIT COMMAND
-# ============================================================
-
 def execute_audit(instance_id):
+
     response = ssm.send_command(
         InstanceIds=[instance_id],
         DocumentName="AWS-RunPowerShellScript",
@@ -632,28 +785,33 @@ def execute_audit(instance_id):
             "commands": [POWERSHELL_SCRIPT]
         },
         TimeoutSeconds=600,
-        Comment="Read-only CVE-2026-142748 Windows inventory audit"
+        Comment="Read-only CVE-2026-142748 .NET and IIS inventory"
     )
 
     command_id = response["Command"]["CommandId"]
     start = time.time()
 
     while time.time() - start < SSM_TIMEOUT:
+
         try:
-            result = ssm.get_command_invocation(
+            invocation = ssm.get_command_invocation(
                 CommandId=command_id,
                 InstanceId=instance_id
             )
 
-            status = result["Status"]
+            status = invocation["Status"]
 
             if status == "Success":
-                output = result.get(
-                    "StandardOutputContent", ""
+
+                output = invocation.get(
+                    "StandardOutputContent",
+                    ""
                 ).strip()
 
                 if not output:
-                    raise RuntimeError("SSM returned empty output")
+                    raise RuntimeError(
+                        "SSM returned empty PowerShell output"
+                    )
 
                 return command_id, json.loads(output)
 
@@ -664,25 +822,41 @@ def execute_audit(instance_id):
                 "Undeliverable",
                 "Terminated"
             ]:
+
                 raise RuntimeError(
-                    f"SSM status: {status}. " +
-                    result.get("StandardErrorContent", "")
+                    f"SSM status: {status}. "
+                    + invocation.get("StandardErrorContent", "")
                 )
 
-        except ClientError as error:
-            if error.response["Error"]["Code"] != "InvocationDoesNotExist":
+        except Exception as error:
+
+            if "InvocationDoesNotExist" not in str(error):
                 raise
 
         time.sleep(POLL_INTERVAL)
 
-    raise TimeoutError("SSM audit command timed out")
+    raise TimeoutError(
+        "SSM audit command timed out"
+    )
 
 
 # ============================================================
-# REPORT ROW BUILDERS
+# REPORT HELPERS
 # ============================================================
+
+def format_dlls(files):
+
+    return "; ".join(
+        (
+            f"{item.get('Path', '')} = "
+            f"{item.get('ProductVersion') or item.get('FileVersion', 'Unknown')}"
+        )
+        for item in files
+    )
+
 
 def base_detail_row(instance):
+
     return {
         "AccountId": ACCOUNT_ID,
         "Region": REGION,
@@ -700,35 +874,25 @@ def base_detail_row(instance):
         "OSBuild": "",
         "Architecture": "",
         "DotNet35Installed": "",
-        "DotNet35Version": "",
+        "DotNet35RegistryVersion": "",
+        "DotNet35DLLVersions": "",
         "DotNet4Installed": "",
         "DotNet4Version": "",
         "DotNet4Release": "",
-        "RequiredSecurityUpdate": "",
-        "SecurityUpdateStatus": "",
-        "HotfixEvidence": "",
-        "ServicingPackageEvidence": "",
-        "PackageCheckAvailable": "",
+        "DotNet4DLLVersions": "",
         "IISInstalled": "",
         "ASPNET45Installed": "",
         "ASPNETInstalled": "",
         "IISServiceStatus": "",
         "IISApplicationPools": "",
-        "SystemWebDLLVersions": "",
-        "InstalledUpdates": "",
-        "RebootPending": "",
+        "IISApplicationPoolRuntimeVersions": "",
         "CVEAssessment": "",
+        "AssessmentDetails": "",
         "AuditTime": datetime.now(timezone.utc).isoformat()
     }
 
 
-def build_summary(row, notes=""):
-    net_version = row.get("DotNet4Version") or "Unknown"
-
-    if row.get("DotNet35Installed") is True or (
-        str(row.get("DotNet35Installed")).lower() == "true"
-    ):
-        net_version += " + .NET 3.5"
+def build_summary(row):
 
     return {
         "InstanceName": row["InstanceName"],
@@ -736,24 +900,23 @@ def build_summary(row, notes=""):
         "ComputerName": row.get("ComputerName", ""),
         "OperatingSystem": row.get("OSName", ""),
         "InstanceState": row.get("FinalState", ""),
-        "DotNetVersion": net_version,
-        "RequiredSecurityUpdate": row.get(
-            "RequiredSecurityUpdate", ""
+        "DotNet35": (
+            "Installed"
+            if str(row.get("DotNet35Installed")).lower() == "true"
+            else "Not installed"
         ),
-        "SecurityUpdateStatus": row.get(
-            "SecurityUpdateStatus", ""
-        ),
-        "IIS_ASPNET": row.get("IIS_ASPNET", ""),
-        "RebootPending": row.get("RebootPending", ""),
+        "DotNet4": row.get("DotNet4Version", ""),
+        "IISStatus": row.get("IISStatus", ""),
+        "ASP.NETStatus": row.get("ASP.NETStatus", ""),
         "CVEAssessment": row.get("CVEAssessment", ""),
+        "AssessmentDetails": row.get("AssessmentDetails", ""),
         "AuditStatus": row.get("AuditStatus", ""),
-        "AuditTime": row.get("AuditTime", ""),
-        "Notes": notes
+        "AuditTime": row.get("AuditTime", "")
     }
 
 
 # ============================================================
-# INSTANCE AUDIT AND RESTORE
+# PROCESS ONE INSTANCE
 # ============================================================
 
 def process_instance(instance):
@@ -763,7 +926,6 @@ def process_instance(instance):
 
     start_requested = False
     stop_error = None
-    audit_error = None
 
     print(
         f"\nProcessing {instance['InstanceName']} "
@@ -771,49 +933,66 @@ def process_instance(instance):
     )
 
     try:
-        # Verify the instance is still stopped.
+
+        # Confirm the instance is still stopped.
         current_state = get_instance_state(instance_id)
 
         if current_state != "stopped":
             raise RuntimeError(
-                f"Instance state changed before processing: {current_state}"
+                f"Instance state changed before start: {current_state}"
             )
 
-        # Mark before API call so cleanup inspects state even if
-        # the start request returns an ambiguous network error.
+        # Set before the API call so cleanup checks actual EC2 state
+        # even if the start request response is interrupted.
         start_requested = True
 
+        print("  Starting instance...")
         start_instance(instance_id)
 
         print("  EC2 state: running")
 
-        # Wait for SSM Online.
         print("  Waiting for SSM Online...")
         row["SSMStatus"] = wait_for_ssm_online(instance_id)
 
-        print("  SSM is Online. Running read-only Windows audit...")
+        print("  SSM Online. Running Windows audit...")
 
         command_id, data = execute_audit(instance_id)
+
         row["SSMCommandId"] = command_id
 
-        # Populate detailed results.
+        # Windows details
         row["ComputerName"] = data.get("ComputerName", "")
         row["OSName"] = data.get("OSName", "")
         row["OSVersion"] = data.get("OSVersion", "")
         row["OSBuild"] = data.get("OSBuild", "")
         row["Architecture"] = data.get("Architecture", "")
 
-        row["DotNet35Installed"] = data.get("DotNet35Installed", "")
-        row["DotNet35Version"] = data.get("DotNet35Version", "")
+        # .NET 3.5
+        row["DotNet35Installed"] = data.get(
+            "DotNet35Installed", ""
+        )
+        row["DotNet35RegistryVersion"] = data.get(
+            "DotNet35Version", ""
+        )
+        row["DotNet35DLLVersions"] = format_dlls(
+            data.get("DotNet35DLLs", [])
+        )
 
-        row["DotNet4Installed"] = data.get("DotNet4Installed", "")
-        row["DotNet4Version"] = data.get("DotNet4Version", "")
-        row["DotNet4Release"] = data.get("DotNet4Release", "")
+        # .NET 4.x
+        row["DotNet4Installed"] = data.get(
+            "DotNet4Installed", ""
+        )
+        row["DotNet4Version"] = data.get(
+            "DotNet4Version", ""
+        )
+        row["DotNet4Release"] = data.get(
+            "DotNet4Release", ""
+        )
+        row["DotNet4DLLVersions"] = format_dlls(
+            data.get("DotNet4DLLs", [])
+        )
 
-        row["WebServer"] = data.get("WebServer", "")
-        row["WebAspNet45"] = data.get("WebAspNet45", "")
-        row["WebAspNet"] = data.get("WebAspNet", "")
-
+        # IIS / ASP.NET
         row["IISInstalled"] = data.get("WebServer", "")
         row["ASPNET45Installed"] = data.get("WebAspNet45", "")
         row["ASPNETInstalled"] = data.get("WebAspNet", "")
@@ -826,113 +1005,103 @@ def process_instance(instance):
             data.get("IISApplicationPools", [])
         )
 
-        row["SystemWebDLLVersions"] = "; ".join(
-            data.get("SystemWebDLLVersions", [])
+        row["IISApplicationPoolRuntimeVersions"] = "; ".join(
+            data.get("IISApplicationPoolRuntimeVersions", [])
         )
 
-        updates = data.get("InstalledUpdates", [])
+        row["IISStatus"] = get_iis_status(data)
 
-        row["InstalledUpdates"] = "; ".join(
-            f"{item.get('KB', '')}:{item.get('InstalledOn', '')}"
-            for item in updates
-        )
+        # Version-based CVE assessment
+        assessment, details = assess_cve(data)
 
-        row["HotfixEvidence"] = "; ".join(
-            item.get("KB", "")
-            for item in updates
-            if item.get("KB", "").upper() in [
-                KB_NET48.upper(),
-                KB_NET481.upper()
-            ]
-        )
-
-        packages = data.get("ServicingPackages", [])
-
-        row["ServicingPackageEvidence"] = "; ".join(
-            item.get("PackageName", "")
-            for item in packages
-        )
-
-        row["PackageCheckAvailable"] = data.get(
-            "PackageCheckAvailable", ""
-        )
-
-        row["RebootPending"] = data.get("RebootPending", "")
-        row["AuditTime"] = data.get("AuditTime", "")
-
-        required_kb, assessment = assess_cve(data)
-
-        row["RequiredSecurityUpdate"] = required_kb
-        row["SecurityUpdateStatus"] = assessment
         row["CVEAssessment"] = assessment
-
-        row["IIS_ASPNET"] = get_iis_assessment(data)
+        row["AssessmentDetails"] = details
 
         row["AuditStatus"] = "Success"
+        row["AuditTime"] = data.get("AuditTime", "")
 
         print(f"  Computer: {row['ComputerName']}")
         print(f"  OS: {row['OSName']}")
-        print(f"  .NET: {row['DotNet4Version']}")
-        print(f"  Required update: {required_kb}")
-        print(f"  Assessment: {assessment}")
+        print(f"  .NET 3.5: {row['DotNet35RegistryVersion']}")
+        print(f"  .NET 4.x: {row['DotNet4Version']}")
+        print(f"  IIS: {row['IISStatus']}")
+        print(f"  CVE assessment: {assessment}")
 
     except Exception as error:
-        audit_error = str(error)
-        row["AuditStatus"] = "Failed"
-        row["AuditError"] = audit_error
-        row["CVEAssessment"] = "Unable to assess"
 
-        print(f"  AUDIT ERROR: {audit_error}")
+        row["AuditStatus"] = "Failed"
+        row["AuditError"] = str(error)
+        row["CVEAssessment"] = "Unable to Determine"
+        row["AssessmentDetails"] = str(error)
+
+        print(f"  AUDIT ERROR: {error}")
 
     finally:
+
         # Restore only the instance for which this script requested
-        # a start. Never stop an instance that was not started here.
+        # a start. Never stop an instance that it did not start.
         if start_requested:
+
             try:
+
                 print("  Restoring original stopped state...")
-                final_state = restore_stopped_state(instance_id)
-                row["FinalState"] = final_state
-                print(f"  Confirmed EC2 state: {final_state}")
+
+                row["FinalState"] = restore_stopped_state(
+                    instance_id
+                )
+
+                print(
+                    f"  EC2 state confirmed: {row['FinalState']}"
+                )
 
             except Exception as error:
+
                 stop_error = str(error)
-                row["FinalState"] = get_instance_state(instance_id)
+
+                try:
+                    row["FinalState"] = get_instance_state(
+                        instance_id
+                    )
+                except Exception:
+                    row["FinalState"] = "Unknown"
+
                 row["AuditError"] = (
                     (row.get("AuditError", "") + " | ")
                     if row.get("AuditError")
                     else ""
                 ) + "STOP/RESTORE ERROR: " + stop_error
 
-                print(f"  CRITICAL: Could not confirm stop: {stop_error}")
+                print(f"  CRITICAL: {stop_error}")
 
         else:
-            row["FinalState"] = get_instance_state(instance_id)
 
-    # Save both reports after the restore attempt.
-    summary_row = build_summary(
-        row,
-        notes=(
-            "Windows audit commands are read-only. "
-            "EC2 start/stop was performed by this script."
-        )
-    )
+            try:
+                row["FinalState"] = get_instance_state(instance_id)
+            except Exception:
+                row["FinalState"] = "Unknown"
+
+    # Save reports after the restore attempt.
+    summary_row = build_summary(row)
 
     save_row(DETAIL_FILE, DETAIL_FIELDS, row)
     save_row(SUMMARY_FILE, SUMMARY_FIELDS, summary_row)
 
+    # Do not proceed if the previous instance's state is uncertain.
     if stop_error:
         raise RuntimeError(
-            f"Stopping/restoring {instance_id} could not be confirmed. "
-            "Aborting the remaining inventory."
+            "Could not confirm the previous instance entered "
+            "stopping/stopped. Aborting remaining instances."
         )
 
 
 # ============================================================
-# INTERACTIVE APPROVAL
+# PER-INSTANCE APPROVAL
 # ============================================================
 
 def request_approval(instance):
+
     while True:
+
         answer = input(
             f"\nProcess {instance['InstanceName']} "
             f"({instance['InstanceId']})? [Y/N/Q]: "
@@ -957,25 +1126,29 @@ def request_approval(instance):
 def main():
 
     print("=" * 72)
-    print("WINDOWS CVE-2026-142748 AUDIT")
+    print("CVE-2026-142748 WINDOWS EC2 AUDIT")
     print("=" * 72)
 
-    print(f"Account : {ACCOUNT_ID}")
-    print(f"Region  : {REGION}")
+    print(f"Account: {ACCOUNT_ID}")
+    print(f"Region : {REGION}")
 
-    print("\nWorkflow:")
-    print("  1. Discover stopped Windows EC2 instances.")
-    print("  2. Ask for approval individually.")
-    print("  3. Start one approved instance.")
-    print("  4. Wait for EC2 running and SSM Online.")
-    print("  5. Run read-only Windows inventory checks.")
-    print("  6. Save the audit results.")
-    print("  7. Stop the same instance.")
-    print("  8. Wait for stopping/stopped before next approval.")
+    print("\nAssessment checks:")
+    print("  - .NET Framework 3.5 runtime versions")
+    print("  - .NET Framework 4.x runtime versions")
+    print("  - IIS Web Server role")
+    print("  - ASP.NET 3.5 / 4.x features")
+    print("  - IIS service and application pools")
 
-    print("\nNo Windows patches or configuration changes will be made.")
-    print("EC2 start/stop state changes will be performed only for")
-    print("instances that were initially stopped and individually approved.")
+    print("\nNo KB, hotfix or patch-installation checks are performed.")
+    print("No Windows configuration or software changes are performed.")
+
+    print("\nEC2 workflow:")
+    print("  - Individual approval for each instance")
+    print("  - Start one instance at a time")
+    print("  - Wait for running and SSM Online")
+    print("  - Execute the read-only audit")
+    print("  - Stop the same instance")
+    print("  - Wait for stopping/stopped before next approval")
 
     instances = discover_stopped_windows_instances()
 
@@ -983,9 +1156,12 @@ def main():
         print("\nNo stopped Windows EC2 instances found.")
         return
 
-    print(f"\nStopped Windows instances discovered: {len(instances)}")
+    print(
+        f"\nStopped Windows instances discovered: {len(instances)}"
+    )
 
     for index, instance in enumerate(instances, start=1):
+
         print(
             f"{index:02d}. "
             f"{instance['InstanceName']:<38} "
@@ -1002,7 +1178,7 @@ def main():
         approval = request_approval(instance)
 
         if approval == "quit":
-            print("\nUser requested exit.")
+            print("\nExit requested.")
             break
 
         if approval == "no":
@@ -1011,10 +1187,12 @@ def main():
             continue
 
         try:
+
             process_instance(instance)
             processed += 1
 
         except Exception as error:
+
             print(f"\nABORTING: {error}")
             print("No additional instances will be started.")
             break
@@ -1023,14 +1201,14 @@ def main():
     print("AUDIT SESSION COMPLETED")
     print("=" * 72)
 
-    print(f"Processed instances : {processed}")
-    print(f"Skipped instances   : {skipped}")
+    print(f"Processed instances: {processed}")
+    print(f"Skipped instances  : {skipped}")
 
-    print(f"\nHuman-readable CSV : {SUMMARY_FILE}")
-    print(f"Detailed CSV       : {DETAIL_FILE}")
+    print(f"\nSummary report : {SUMMARY_FILE}")
+    print(f"Detailed report: {DETAIL_FILE}")
 
-    print("\nReview the CVEAssessment and SecurityUpdateStatus columns.")
-    print("A failed or undetermined result must not be treated as patched.")
+    print("\nReview the CVEAssessment and IISStatus columns.")
+    print("Unable to Determine must not be treated as Not Affected.")
 
 
 if __name__ == "__main__":
